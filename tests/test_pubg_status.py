@@ -91,7 +91,7 @@ class PubgStatusTest(unittest.TestCase):
                 app = main.SteamBanApp.__new__(main.SteamBanApp)
                 app.events = queue.Queue()
                 app.query_cancel_event = threading.Event()
-                def reject(*_args):
+                def reject(*_args, **_kwargs):
                     app.query_cancel_event.set()
                     raise auth_error(5)
                 with patch.object(steam_login, 'resolve_steam_id', side_effect=reject), \
@@ -283,7 +283,7 @@ class PubgStatusTest(unittest.TestCase):
                 app = main.SteamBanApp.__new__(main.SteamBanApp)
                 app.events = queue.Queue()
 
-                def resolve(account, _password):
+                def resolve(account, _password, **_kwargs):
                     if account == 'bad':
                         raise auth_error(5)
                     if account == 'service_down':
@@ -322,7 +322,7 @@ class PubgStatusTest(unittest.TestCase):
                 app = main.SteamBanApp.__new__(main.SteamBanApp)
                 app.events = queue.Queue()
                 cancellation = threading.Event()
-                def resolve(*args):
+                def resolve(*args, **_kwargs):
                     cancellation.set()
                     if error:
                         raise error

@@ -11,6 +11,7 @@ import ctypes.wintypes
 import hashlib
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -175,15 +176,8 @@ def shutdown_steam(steam_exe: str, timeout: float = 40.0) -> bool:
 
 
 def launch_login(steam_exe: str, account: str, password: str = '') -> subprocess.Popen:
-    """带账号密码直接启动 Steam（命令行登录，Steam 会直接完成登录，无需模拟输入）。
-
-    实测（2026-09，本机 Steam）：steam.exe -noreactlogin -login 账号 密码 会在 10 秒左右
-    直接登录成功，完全不需要模拟键盘或鼠标；不带密码时 Steam 只会弹出登录框并停在那里。
-    代价是密码会出现在进程命令行里（任务管理器/WMI 可见），所以只在真正需要登录时调用。
-    """
+    """只预填账号启动 Steam；密码由后续受核验的安全表单提交。"""
     command = [steam_exe, "-noreactlogin", "-login", account]
-    if password:
-        command.append(password)
     return subprocess.Popen(command,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
@@ -1086,6 +1080,46 @@ def wait_for_steam_login(
     return 'timeout', 0
 
 
+def submit_login_form(hwnd: int, steam_exe: str, account: str, password: str) -> bool:
+    """Set verified UI Automation controls only; never guess focus or use clipboard."""
+    if not _is_expected_steam_process_image(_window_process_image(hwnd), steam_exe):
+        return False
+    script = r'''
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$p=[Console]::In.ReadLine() | ConvertFrom-Json
+$root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]([long]$p.hwnd))
+$condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+$edits=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+$passwords=@();$accounts=@()
+foreach($edit in $edits){if($edit.Current.IsEnabled -and -not $edit.Current.IsOffscreen){if($edit.Current.IsPassword){$passwords+=,$edit}else{$accounts+=,$edit}}}
+if($passwords.Count -ne 1 -or $accounts.Count -ne 1){exit 2}
+$pattern=$null
+if(-not $passwords[0].TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){exit 2}
+if($accounts.Count -eq 1){
+ $accountPattern=$null
+ if(-not $accounts[0].TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$accountPattern)){exit 2}
+ $accountPattern.SetValue([string]$p.account)
+}
+$buttons=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button))
+$submit=@($buttons | Where-Object {$_.Current.Name -match '^(?i:sign in|log in|登录|登入)$' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+if($submit.Count -ne 1){exit 2}
+$invoke=$null
+if(-not $submit[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){exit 2}
+$pattern.SetValue([string]$p.password)
+$invoke.Invoke()
+'''
+    command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+               base64.b64encode(script.encode('utf-16-le')).decode('ascii')]
+    try:
+        result = subprocess.run(command, input=json.dumps({'hwnd': hwnd, 'account': account, 'password': password}) + '\n',
+                                text=True, encoding='utf-8', capture_output=True, timeout=8,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def automate_steam_login(
     password: str,
     steam_exe: str,
@@ -1093,28 +1127,25 @@ def automate_steam_login(
     cancel_event: threading.Event | None = None,
     progress: Callable[[float], None] | None = None,
     diagnose: Callable[[str], None] | None = None,
+    account: str = '',
 ) -> str:
     """等 Steam 自己登录或弹出登录窗口；只有后者才需要注入密码。"""
     if os.name != 'nt':
         return '自动填密码仅支持 Windows'
     state, value = wait_for_steam_login(steam_exe, timeout, cancel_event, progress, diagnose)
     if state == 'logged_in':
-        # 两条路都会到这里：Steam 用缓存令牌免密进去，或命令行账号密码直接登录成功。
-        return '已自动登录成功（Steam 用命令行账号密码或本机记住的登录信息直接进入，全程没有模拟键盘鼠标）'
+        return '已自动登录成功（Steam 使用本机登录缓存）'
     if state == 'timeout':
         return f'{int(timeout)} 秒内没有等到 Steam 登录窗口，也没检测到 Steam 已登录：{describe_steam_startup(steam_exe)}'
     hwnd = value
-    # 先让命令行账号密码自己登录（实测 8~10 秒）。成功即返回，全程不模拟键盘鼠标。
-    if wait_for_logged_on(steam_exe, LOGIN_COMMAND_GRACE, cancel_event, progress):
-        return '已自动登录成功（命令行账号密码，全程没有模拟键盘鼠标）'
-    # 命令行没成功就只有两种情况：需要 Steam Guard 验证码，或账号密码不对——
-    # 这两种情况程序都不该去猜、更不该模拟键盘鼠标往窗口里打字（那会把正确密码变成
-    # 错误尝试，甚至写进别的控件）。交给用户在官方窗口里处理。
+    _raise_if_login_cancelled(cancel_event)
+    if account and password and submit_login_form(hwnd, steam_exe, account, password):
+        if wait_for_logged_on(steam_exe, LOGIN_COMMAND_GRACE, cancel_event, progress):
+            return '已自动登录成功（安全表单提交）'
+        return '登录未完成：请在 Steam 窗口完成验证'
     if steam_connection_state(steam_exe) == 'connecting':
-        return ('命令行账号密码已提交，但 Steam 当时还没连上服务器（代理/VPN 常见），'
-                '也没有完成登录；请先解决网络后重试，或直接在 Steam 窗口里登录。')
-    return ('命令行账号密码已提交，Steam 仍停在登录窗口：可能需要 Steam Guard 验证码或密码不正确，'
-            '请在 Steam 窗口里完成验证（本程序不会模拟键盘鼠标）。')
+        return 'Steam 没连上服务器，请稍后重试'
+    return '登录未完成：当前 Steam 登录框不支持安全填入，请在官方窗口完成登录'
 
 
 # ---------------------------------------------------------------------------
@@ -1162,8 +1193,32 @@ def _rsa_encrypt(password: bytes, modulus: int, exponent: int) -> bytes:
     return pow(int.from_bytes(block, 'big'), exponent, modulus).to_bytes(size, 'big')
 
 
-def _auth_json(request) -> dict:
-    with urlopen(request, timeout=30) as response:
+def _auth_json(request, cancel_event: threading.Event | None = None) -> dict:
+    if cancel_event is None:
+        return _read_auth_json(request)
+    _raise_if_login_cancelled(cancel_event)
+    result = queue.Queue(maxsize=1)
+    def fetch():
+        try:
+            _raise_if_login_cancelled(cancel_event)
+            result.put((True, _read_auth_json(request)))
+        except Exception as exc:
+            result.put((False, exc))
+    threading.Thread(target=fetch, daemon=True).start()
+    while True:
+        _raise_if_login_cancelled(cancel_event)
+        try:
+            success, value = result.get(timeout=.1)
+        except queue.Empty:
+            continue
+        _raise_if_login_cancelled(cancel_event)
+        if success:
+            return value
+        raise value
+
+
+def _read_auth_json(request) -> dict:
+    with urlopen(request, timeout=8) as response:
         try:
             payload = json.loads(response.read().decode('utf-8', 'ignore'))
         except json.JSONDecodeError:
@@ -1200,13 +1255,13 @@ def _auth_error(payload: dict, status: int) -> SteamAuthError:
     return SteamAuthError('Steam 没有返回账号信息（HTTP %s）' % status)
 
 
-def resolve_steam_id(account: str, password: str) -> str:
+def resolve_steam_id(account: str, password: str, cancel_event: threading.Event | None = None) -> str:
     """用账号密码换 SteamID64；失败抛 SteamAuthError（错误信息可直接显示给用户）。"""
     if not account or not password:
         raise SteamAuthError('缺少账号或密码')
     key_url = '%s/GetPasswordRSAPublicKey/v1/?%s' % (AUTH_API_BASE, urlencode({'account_name': account}))
     try:
-        key_payload = _auth_json(Request(key_url, headers=AUTH_HEADERS))
+        key_payload = _auth_json(Request(key_url, headers=AUTH_HEADERS), cancel_event=cancel_event)
     except (HTTPError, URLError, OSError, ValueError) as exc:
         raise SteamAuthError('无法连接 Steam：%s' % exc) from exc
     key = (key_payload or {}).get('response') or {}
@@ -1223,7 +1278,7 @@ def resolve_steam_id(account: str, password: str) -> str:
     }).encode('ascii')
     request = Request('%s/BeginAuthSessionViaCredentials/v1/' % AUTH_API_BASE, data=body, headers=AUTH_HEADERS)
     try:
-        payload = _auth_json(request)
+        payload = _auth_json(request, cancel_event=cancel_event)
     except HTTPError as exc:
         try:
             payload = json.loads(exc.read().decode('utf-8', 'ignore'))

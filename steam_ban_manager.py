@@ -34,8 +34,8 @@ from urllib.request import Request, urlopen
 import ttkbootstrap as ttk
 
 APP_NAME = "PUBG账号管理系统"
-APP_VERSION = "5.0"
-GITHUB_REPOSITORY = "spdw666/PUBG-Auto-Login"
+APP_VERSION = "5.1.0"
+GITHUB_REPOSITORY = "Miao9201/PUBG-Account-Manager"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
 STEAM_API_KEY_APPLICATION_URL = "https://steamcommunity.com/dev/apikey"
 APP_DATA_FOLDER_NAME = "PUBG-Auto-Login"
@@ -669,9 +669,9 @@ def merge_legacy_user_data(legacy_directory: Path, data_directory: Path) -> dict
 
     data_directory.mkdir(parents=True, exist_ok=True)
     source = sqlite3.connect(f'{source_database.as_uri()}?mode=ro', uri=True)
-    source.row_factory = sqlite3.Row
+    source.row_factory = AccountStore._password_row
     destination = sqlite3.connect(destination_database)
-    destination.row_factory = sqlite3.Row
+    destination.row_factory = AccountStore._password_row
     try:
         AccountStore._create_schema(destination)
         source_columns = _table_columns(source, 'accounts')
@@ -739,7 +739,7 @@ def merge_legacy_user_data(legacy_directory: Path, data_directory: Path) -> dict
                         'account_name': values['account_name'],
                         'steam_id': steam_id,
                         'note': values['note'],
-                        'password': values['password'],
+                        'password': AccountStore._encode_password(values['password']),
                         'status': str(values.get('status') or '未查询'),
                         'query_error': str(values.get('query_error') or ''),
                     }
@@ -763,6 +763,7 @@ def merge_legacy_user_data(legacy_directory: Path, data_directory: Path) -> dict
                         updates[column] = values[column]
                 if 'password' in updates:
                     result['passwords_filled'] += 1
+                    updates['password'] = AccountStore._encode_password(updates['password'])
 
                 # 当前已经查询过时，保留它的查询状态；当前从未查询才用旧库结果补齐。
                 if not _nonempty(current['checked_at']) and _nonempty(values.get('checked_at')):
@@ -960,6 +961,15 @@ def pubg_assessment(player: dict[str, Any]) -> str:
             or economy not in ('', 'none', 'unknown')):
         return 'PUBG封禁'
     return '未知' if economy == 'unknown' else '未封禁'
+
+
+def ban_label_for_row(row) -> str:
+    """最近有效封禁结果独立于本次任务的取消/失败状态。"""
+    label = pubg_assessment({'NumberOfGameBans': row['game_bans'],
+                            'CommunityBanned': row['community_banned'], 'EconomyBan': row['economy_ban']})
+    if label == '未封禁' and not row['api_bans_json'] and row['status'] != '查询成功':
+        return '查询失败' if row['status'] == '查询失败' else '未查询'
+    return '封禁' if label == 'PUBG封禁' else label
 
 
 @dataclass(frozen=True)
@@ -1205,14 +1215,88 @@ class AccountStore:
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self._auto_delete_backup = None
         self.connection = self._open_connection(db_path)
-        self._create_schema(self.connection)
+        try:
+            self._create_schema(self.connection)
+        except Exception:
+            self.connection.close()
+            raise
+
+    @staticmethod
+    def _encode_password(password: str) -> str:
+        if not password:
+            return ''
+        return 'dpapi-v1:' + base64.b64encode(DpapiKeyStore._protect(password.encode('utf-8'))).decode('ascii')
+
+    @staticmethod
+    def _decode_password(password: str) -> str:
+        if not password or not password.startswith('dpapi-v1:'):
+            return password or ''
+        try:
+            return DpapiKeyStore._unprotect(base64.b64decode(password[9:], validate=True)).decode('utf-8')
+        except (ValueError, UnicodeError, KeyStorageError) as exc:
+            raise KeyStorageError('账号密码无法解密，请使用原 Windows 用户或恢复备份。') from exc
+
+    @staticmethod
+    def _password_row(cursor, values):
+        values = list(values)
+        for index, column in enumerate(cursor.description):
+            if column[0] == 'password':
+                values[index] = AccountStore._decode_password(values[index])
+        return sqlite3.Row(cursor, tuple(values))
+
+    @staticmethod
+    def _write_backup(connection, target: Path) -> Path:
+        snapshot = sqlite3.connect(':memory:')
+        try:
+            connection.backup(snapshot)
+            protected = b'PUBGBACKUP1\n' + DpapiKeyStore._protect(snapshot.serialize())
+        finally:
+            snapshot.close()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix('.tmp')
+        temporary.write_bytes(protected)
+        temporary.replace(target)
+        return target
+
+    def create_backup(self, reason: str = 'manual') -> Path:
+        target = self.db_path.parent / 'backups' / (datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+                                                  + '-' + reason + '.pubgbackup')
+        return self._write_backup(self.connection, target)
+
+    def restore_backup(self, path: Path) -> None:
+        data = path.read_bytes()
+        if not data.startswith(b'PUBGBACKUP1\n'):
+            raise ValueError('不是有效的账号库备份。')
+        candidate = sqlite3.connect(':memory:')
+        try:
+            serialized = bytearray(DpapiKeyStore._unprotect(data[12:]))
+            if serialized[:16] != b'SQLite format 3\x00':
+                raise ValueError('账号库备份格式错误。')
+            serialized[18:20] = b'\x01\x01'  # Backup API includes committed WAL pages in this snapshot.
+            candidate.deserialize(bytes(serialized))
+            if candidate.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                raise ValueError('账号库备份校验失败。')
+            required = _table_columns(self.connection, 'accounts')
+            if not required.issubset(_table_columns(candidate, 'accounts')):
+                raise ValueError('账号库备份字段不完整。')
+            candidate.execute('SELECT state_key, state_value FROM app_state').fetchall()
+            for row in candidate.execute('SELECT password FROM accounts'):
+                self._decode_password(row[0])
+            self.create_backup('before-restore')
+            candidate.backup(self.connection)
+            self._create_schema(self.connection)
+            self._auto_delete_backup = None
+        finally:
+            candidate.close()
 
     @staticmethod
     def _open_connection(db_path: Path) -> sqlite3.Connection:
         """每个线程使用自己的 SQLite 连接，避免跨线程访问造成界面卡死或异常。"""
         connection = sqlite3.connect(db_path, timeout=15)
-        connection.row_factory = sqlite3.Row
+        connection.row_factory = AccountStore._password_row
+        connection.execute('PRAGMA secure_delete = ON')
         connection.execute('PRAGMA busy_timeout = 15000')
         connection.execute('PRAGMA journal_mode = WAL')
         connection.execute('PRAGMA synchronous = NORMAL')
@@ -1264,6 +1348,21 @@ class AccountStore:
             AccountStore._migrate_legacy_passwords_to_plaintext(connection)
         connection.execute('CREATE INDEX IF NOT EXISTS idx_accounts_last_login ON accounts(last_login_at DESC)')
         connection.commit()
+        cursor = connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        plaintext = [row for row in cursor.execute('SELECT id,password FROM accounts')
+                     if row['password'] and not row['password'].startswith('dpapi-v1:')]
+        if plaintext:
+            filename = connection.execute('PRAGMA database_list').fetchone()[2]
+            if filename:
+                AccountStore._write_backup(connection, Path(filename).parent / 'backups' /
+                                           (datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-before-encryption.pubgbackup'))
+            encrypted = [(AccountStore._encode_password(row['password']), row['id']) for row in plaintext]
+            with connection:
+                connection.executemany('UPDATE accounts SET password=? WHERE id=?', encrypted)
+            connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            connection.execute('VACUUM')
+            connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
     @staticmethod
     def _decrypt_legacy_password(password_enc: str) -> str:
@@ -1307,7 +1406,8 @@ class AccountStore:
     def _safe_where() -> str:
         """查询成功且没有任何封禁（未查询的不算）。"""
         return """
-            (status = '查询成功'
+            ((status = '查询成功' OR COALESCE(api_bans_json, '') <> '')
+             AND status <> '查询失败'
              AND COALESCE(game_bans, 0) = 0
              AND COALESCE(community_banned, 0) = 0
              AND COALESCE(economy_ban, 'none') IN ('none', ''))
@@ -1343,10 +1443,19 @@ class AccountStore:
     def delete_wrong_password_account(self, account_id: int, tested_password: str,
                                       tested_account_name: str | None = None) -> bool:
         """只删除刚刚验证失败的同一份密码，防止并发编辑后误删。"""
+        cursor = self.connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        row = cursor.execute('SELECT account_name,password FROM accounts WHERE id=?', (account_id,)).fetchone()
+        if row is None or self._decode_password(row['password']) != tested_password:
+            return False
+        if tested_account_name is not None and row['account_name'] != tested_account_name:
+            return False
+        if not self._auto_delete_backup:
+            self._auto_delete_backup = self.create_backup('before-auto-delete')
         with self.connection:
             removed = self.connection.execute(
                 'DELETE FROM accounts WHERE id=? AND password=? AND (? IS NULL OR account_name=?)',
-                (account_id, tested_password, tested_account_name, tested_account_name),
+                (account_id, row['password'], tested_account_name, tested_account_name),
             ).rowcount
             if removed:
                 self.connection.execute(
@@ -1355,9 +1464,17 @@ class AccountStore:
                 )
         return bool(removed)
 
-    def count_accounts(self, mode: str = 'all') -> int:
-        where = self._mode_where(mode)
-        return int(self.connection.execute(f'SELECT COUNT(*) FROM accounts {where}').fetchone()[0])
+    @staticmethod
+    def _query_where(mode: str, search: str = '') -> tuple[str, tuple]:
+        where = AccountStore._mode_where(mode)
+        if not search.strip():
+            return where, ()
+        where += (' AND ' if where else 'WHERE ') + '(instr(lower(account_name),lower(?))>0 OR instr(steam_id,?)>0)'
+        return where, (search.strip(), search.strip())
+
+    def count_accounts(self, mode: str = 'all', search: str = '') -> int:
+        where, params = self._query_where(mode, search)
+        return int(self.connection.execute(f'SELECT COUNT(*) FROM accounts {where}', params).fetchone()[0])
 
     def account_totals(self) -> tuple[int, int]:
         row = self.connection.execute("""
@@ -1369,14 +1486,14 @@ class AccountStore:
         """).fetchone()
         return int(row[0]), int(row[1])
 
-    def list_accounts_page(self, offset: int, limit: int, mode: str = 'all') -> tuple[list[sqlite3.Row], int]:
-        where = self._mode_where(mode)
-        total = int(self.connection.execute(f'SELECT COUNT(*) FROM accounts {where}').fetchone()[0])
+    def list_accounts_page(self, offset: int, limit: int, mode: str = 'all', search: str = '') -> tuple[list[sqlite3.Row], int]:
+        where, params = self._query_where(mode, search)
+        total = int(self.connection.execute(f'SELECT COUNT(*) FROM accounts {where}', params).fetchone()[0])
         rows = self.connection.execute(
             f'SELECT * FROM accounts {where}'
             # Row IDs preserve first-import order, even after logging in or reimporting an account.
             ' ORDER BY id ASC LIMIT ? OFFSET ?',
-            (limit, offset),
+            (*params, limit, offset),
         ).fetchall()
         return rows, total
 
@@ -1528,7 +1645,7 @@ class AccountStore:
                     steam_id = placeholder_for(account_name)
                 if password:
                     stats['passwords_saved'] += 1
-                password = password or ''
+                password = AccountStore._encode_password(password or '')
                 real_id = bool(STEAM_ID_PATTERN.fullmatch(steam_id))
                 existing = None
                 if account_name:
@@ -1736,7 +1853,7 @@ class AccountStore:
         steam_id = normalize_steam_id(steam_id)
         account_name = account_name.strip()
         note = note.strip()
-        password = password or ''
+        password = self._encode_password(password or '')
         with self.connection:
             if account_id is None:
                 self.connection.execute(self.UPSERT_SQL, (account_name, steam_id, note, password, utc_now()))
@@ -1789,7 +1906,7 @@ class AccountStore:
                         (
                             placeholder['account_name'] or '',
                             placeholder['note'] or '',
-                            placeholder['password'] or '',
+                            self._encode_password(placeholder['password'] or ''),
                             int(existing['id']),
                         ),
                     )
@@ -1807,6 +1924,7 @@ class AccountStore:
         ids = [int(item) for item in account_ids]
         if not ids:
             return
+        self.create_backup('before-delete')
         with self.connection:
             for chunk in id_chunks(ids):
                 marks = ','.join('?' for _ in chunk)
@@ -1862,15 +1980,16 @@ class AccountStore:
     def save_result(self, account_id: int, player: dict[str, Any] | None, error: str = '') -> None:
         self.save_results_batch([(account_id, player, error)])
 
-    def export_account_rows(self, account_ids: Iterable[int] | None = None, mode: str = 'all') -> Iterator[tuple]:
+    def export_account_rows(self, account_ids: Iterable[int] | None = None, mode: str = 'all', search: str = '') -> Iterator[tuple]:
         """导出账号（账号名、SteamID64、备注和明文密码）。
 
         指定 account_ids 时按所选账号导出；未指定时可按 risk/safe 筛选导出，默认导出全部。
         """
         columns = 'SELECT account_name, steam_id, note, password FROM accounts'
         if account_ids is None:
+            where, params = self._query_where(mode, search)
             cursor = self.connection.execute(
-                f'{columns} {self._mode_where(mode)} ORDER BY account_name COLLATE NOCASE, steam_id'
+                f'{columns} {where} ORDER BY account_name COLLATE NOCASE, steam_id', params
             )
         else:
             ids = [int(item) for item in account_ids]
@@ -1897,6 +2016,34 @@ class AccountStore:
         yield from cursor
 
 
+def _read_ban_response(request, cancel_event):
+    def read():
+        if cancel_event is not None and cancel_event.is_set():
+            raise SteamApiFatalError('查询已取消')
+        with urlopen(request, timeout=8) as response:
+            return json.loads(response.read().decode('utf-8'))
+    if cancel_event is None:
+        return read()
+    result = queue.Queue(maxsize=1)
+    def fetch():
+        try:
+            result.put((True, read()))
+        except Exception as exc:
+            result.put((False, exc))
+    threading.Thread(target=fetch, daemon=True).start()
+    while not cancel_event.is_set():
+        try:
+            success, value = result.get(timeout=.1)
+        except queue.Empty:
+            continue
+        if cancel_event.is_set():
+            break
+        if success:
+            return value
+        raise value
+    raise SteamApiFatalError('查询已取消')
+
+
 def request_player_bans(api_key: str, steam_ids: list[str],
                         cancel_event: threading.Event | None = None) -> dict[str, dict[str, Any]]:
     if not api_key.strip():
@@ -1918,8 +2065,7 @@ def request_player_bans(api_key: str, steam_ids: list[str],
                 raise SteamApiFatalError('查询已取消')
             delay = API_RETRY_DELAY * (2 ** attempt)
             try:
-                with urlopen(request, timeout=25) as response:
-                    payload = json.loads(response.read().decode('utf-8'))
+                payload = _read_ban_response(request, cancel_event)
             except HTTPError as exc:
                 exc.close()
                 if exc.code in (401, 403):
@@ -2862,6 +3008,8 @@ class SteamBanApp:
         self.show_only_risk_var = BooleanVar(value=False)
         self.show_only_safe_var = BooleanVar(value=False)
         self.show_only_unqueried_var = BooleanVar(value=False)
+        self.search_var = StringVar(value='')
+        self._search_after = None
         self.checked_ids = set()
         self._menu_account_id = None
         self.events = queue.Queue()
@@ -2939,6 +3087,57 @@ class SteamBanApp:
         self.remember_key_var.set(False)
         self.key_state_var.set("仅本次运行")
         self.status_var.set("API Key 已清除")
+
+    def backup_accounts(self) -> None:
+        if self._closing or self.query_running or self.import_running or self.login_running:
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, title='保存加密账号备份',
+                    defaultextension='.pubgbackup', initialfile=f'accounts-{datetime.now():%Y%m%d-%H%M%S}.pubgbackup',
+                    filetypes=[('加密账号备份', '*.pubgbackup')])
+        if not path:
+            return
+        try:
+            self.store._write_backup(self.store.connection, Path(path))
+            self.status_var.set('账号库已备份')
+            messagebox.showinfo(APP_NAME, '加密备份已保存，仅原 Windows 用户可恢复。', parent=self.root)
+        except (OSError, sqlite3.Error, KeyStorageError) as exc:
+            messagebox.showerror(APP_NAME, f'备份失败：{exc}', parent=self.root)
+
+    def restore_accounts(self) -> None:
+        if self._closing or self.query_running or self.import_running or self.login_running:
+            return
+        path = filedialog.askopenfilename(parent=self.root, title='恢复加密账号备份',
+                                         filetypes=[('加密账号备份', '*.pubgbackup')])
+        if not path or not messagebox.askyesno(APP_NAME, '恢复会替换当前账号库；替换前将自动备份当前数据。继续吗？', parent=self.root):
+            return
+        try:
+            self.store.restore_backup(Path(path))
+            self.checked_ids.clear()
+            self.query_states.clear()
+            self.search_var.set('')
+            self.auto_delete_wrong_password_var.set(self.store.auto_delete_wrong_password_enabled())
+            self.refresh_table()
+            self.status_var.set('账号库已恢复')
+            messagebox.showinfo(APP_NAME, '账号库已恢复。API Key 设置保持当前值。', parent=self.root)
+        except (OSError, sqlite3.Error, ValueError, KeyStorageError) as exc:
+            messagebox.showerror(APP_NAME, f'恢复失败，当前账号库已保留：{exc}', parent=self.root)
+
+    def _search_changed(self, *_args) -> None:
+        if self._search_after is not None:
+            self.root.after_cancel(self._search_after)
+        self._search_after = self.root.after(200, self._apply_search)
+
+    def _apply_search(self) -> None:
+        self._search_after = None
+        self.checked_ids.clear()
+        selected = self.tree.selection()
+        if selected:
+            self.tree.selection_remove(selected)
+        self.refresh_table()
+
+    def _search_text(self) -> str:
+        variable = getattr(self, 'search_var', None)
+        return variable.get().strip() if variable is not None else ''
 
     def _toggle_password_visibility(self) -> None:
         """原地切换密码列显示，避免重建列表导致长列表跳回顶部。"""
@@ -3060,6 +3259,7 @@ class SteamBanApp:
             self.status_var.set("未找到 Steam，已打开登录页")
             return
         previous_account_id = self.store.active_account_id()
+        self.store._auto_delete_backup = None
         self.login_running = True
         self.login_cancel_event = threading.Event()
         self._set_controls(False)
@@ -3109,7 +3309,7 @@ class SteamBanApp:
                 return
             if auto_delete_wrong_password:
                 try:
-                    steam_login.resolve_steam_id(account_name, password)
+                    steam_login.resolve_steam_id(account_name, password, cancel_event=cancel_event)
                 except steam_login.SteamInvalidPasswordError:
                     if cancel_event is not None and cancel_event.is_set():
                         self.events.put(("steam_login_cancelled", None))
@@ -3152,7 +3352,7 @@ class SteamBanApp:
 
             login_result = steam_login.automate_steam_login(
                 password, steam_exe, cancel_event=cancel_event,
-                progress=login_progress, diagnose=login_diagnose,
+                progress=login_progress, diagnose=login_diagnose, account=account_name,
             )
         except steam_login.LoginAutomationCancelled:
             self.events.put(("steam_login_cancelled", None))
@@ -3168,7 +3368,7 @@ class SteamBanApp:
                 "steam_login_done",
                 (
                     account_id,
-                    utc_now(),
+                    utc_now() if login_result.startswith('已自动登录成功') else None,
                     login_status_message(account_name, login_result),
                 ),
             )
@@ -3263,6 +3463,9 @@ class SteamBanApp:
             self.clear_saved_key_button,
             self.steam_login_button,
             self.auto_delete_wrong_password_button,
+            self.backup_accounts_button,
+            self.restore_accounts_button,
+            self.search_entry,
         ):
             widget.configure(state=state)
 
@@ -3295,11 +3498,8 @@ class SteamBanApp:
         self.root.after_idle(self._load_more_if_needed)
 
     def _insert_table_row(self, row: sqlite3.Row, selected: set[int] | None = None) -> None:
-        ban_label = pubg_assessment({'NumberOfGameBans': row['game_bans'],
-                                    'CommunityBanned': row['community_banned'], 'EconomyBan': row['economy_ban']})
-        if ban_label == '未封禁' and row['status'] != '查询成功':
-            ban_label = row['status'] if row['status'] == '查询失败' else '未查询'
-        risk = ban_label in ('PUBG封禁', '查询失败', '未知')
+        ban_label = ban_label_for_row(row)
+        risk = ban_label in ('封禁', '查询失败', '未知')
         tag = "risk" if risk and row["status"] != "查询失败" else "failure" if row["status"] == "查询失败" else "success" if row["status"] == "查询成功" else ""
         values = (
             "■" if row["id"] in self.checked_ids else "□",
@@ -3311,7 +3511,11 @@ class SteamBanApp:
             row['steam_id'] if (row['status'] == '查询成功' or row['api_bans_json'])
             and STEAM_ID_PATTERN.fullmatch(row['steam_id']) else '',
         )
-        item = self.tree.insert("", "end", iid=str(row["id"]), values=values, tags=(tag,) if tag else ())
+        item = str(row['id'])
+        if self.tree.exists(item):
+            self.tree.item(item, values=values, tags=(tag,) if tag else ())
+        else:
+            self.tree.insert("", "end", iid=item, values=values, tags=(tag,) if tag else ())
         if selected and row["id"] in selected:
             self.tree.selection_add(item)
 
@@ -3366,6 +3570,7 @@ class SteamBanApp:
                 self.loaded_rows,
                 TREE_LOAD_CHUNK,
                 self._filter_mode(),
+                self._search_text(),
             )
             self.table_total = total
             for row in rows:
@@ -3380,16 +3585,58 @@ class SteamBanApp:
         if self.loaded_rows < self.table_total:
             self._append_table_rows()
 
-    def refresh_table(self) -> None:
+    def refresh_table(self, preserve_rows: bool = False) -> None:
         if hasattr(self, 'view'):
             self.view.refresh_account_totals()
         selected = {int(item) for item in self.tree.selection()}
+        if preserve_rows:
+            position = self.tree.yview()[0]
+            rows, total = self.store.list_accounts_page(0, max(TREE_LOAD_CHUNK, self.loaded_rows),
+                                                        self._filter_mode(), self._search_text())
+            desired = {str(row['id']) for row in rows}
+            for item in self.tree.get_children():
+                if item not in desired:
+                    self.tree.delete(item)
+            for index, row in enumerate(rows):
+                self._insert_table_row(row, selected)
+                self.tree.move(str(row['id']), '', index)
+            self.loaded_rows = len(rows)
+            self.table_total = total
+            self._update_list_summary()
+            self.tree.yview_moveto(position)
+            return
         for item in self.tree.get_children():
             self.tree.delete(item)
         self.loaded_rows = 0
-        self.table_total = self.store.count_accounts(self._filter_mode())
+        self.table_total = self.store.count_accounts(self._filter_mode(), self._search_text())
         self._update_list_summary()
         self._append_table_rows(selected)
+
+    def _refresh_changed_rows(self, account_ids: set[int]) -> None:
+        if not account_ids:
+            return
+        where, params = self.store._query_where(self._filter_mode(), self._search_text())
+        selected = {int(item) for item in self.tree.selection()}
+        membership_changed = False
+        for chunk in id_chunks(account_ids):
+            marks = ','.join('?' for _ in chunk)
+            sql = f'SELECT * FROM accounts {where}' + (' AND ' if where else ' WHERE ') + f'id IN ({marks})'
+            rows = self.store.connection.execute(sql, (*params, *chunk)).fetchall()
+            matched = {row['id'] for row in rows}
+            for key in chunk:
+                if self.tree.exists(str(key)) and key not in matched:
+                    self.tree.delete(str(key))
+                    membership_changed = True
+            for row in rows:
+                if self.tree.exists(str(row['id'])):
+                    self._insert_table_row(row, selected)
+                else:
+                    membership_changed = True
+        if membership_changed:
+            self.refresh_table(preserve_rows=True)
+        else:
+            self.view.refresh_account_totals()
+            self._update_list_summary()
 
     def _start_legacy_profile_scan(self) -> None:
         if self.legacy_scan_running or not self._should_scan_legacy_profile:
@@ -3491,7 +3738,11 @@ class SteamBanApp:
             return
         if not messagebox.askyesno(APP_NAME, f"确定删除选中的 {len(selected)} 条记录吗？查询历史也会一并删除。", parent=self.root):
             return
-        self.store.delete_accounts(selected)
+        try:
+            self.store.delete_accounts(selected)
+        except (OSError, sqlite3.Error, KeyStorageError) as exc:
+            messagebox.showerror(APP_NAME, f'备份或删除失败，账号已保留：{exc}', parent=self.root)
+            return
         self.checked_ids -= set(selected)          # 删掉的账号不要再留在勾选集合里
         self.refresh_table()
         self.status_var.set(f"已删除 {len(selected)} 个账号")
@@ -3574,8 +3825,9 @@ class SteamBanApp:
     def export_accounts(self) -> None:
         """导出账号（含密码）：勾选/选中优先；筛选状态下可明确只导出当前结果。"""
         filter_mode = self._filter_mode()
-        filter_count = self.store.count_accounts(filter_mode) if filter_mode != 'all' else 0
-        format_dialog = ExportFormatDialog(self.root, filter_mode, filter_count)
+        search = self._search_text()
+        filter_count = self.store.count_accounts(filter_mode, search) if filter_mode != 'all' or search else 0
+        format_dialog = ExportFormatDialog(self.root, 'search' if search else filter_mode, filter_count)
         self.root.wait_window(format_dialog.window)
         if not format_dialog.result:
             return
@@ -3588,11 +3840,13 @@ class SteamBanApp:
         }[kind]
         ids = self._selected_ids()
         export_mode = 'all'
+        export_search = ''
         if ids:
             scope = f"勾选/选中的 {len(ids)} 个账号"
-        elif filtered_only and filter_mode != 'all':
+        elif filtered_only and (filter_mode != 'all' or search):
             scope = f"当前筛选的 {filter_count} 个账号"
             export_mode = filter_mode
+            export_search = search
         else:
             scope = "全部账号"
         path = filedialog.asksaveasfilename(
@@ -3612,8 +3866,8 @@ class SteamBanApp:
             return
         target = Path(path)
         try:
-            count = write_account_export(target, self.store.export_account_rows(ids or None, export_mode))
-        except OSError as exc:
+            count = write_account_export(target, self.store.export_account_rows(ids or None, export_mode, export_search))
+        except (OSError, KeyStorageError) as exc:
             messagebox.showerror(APP_NAME, f"导出失败：{exc}", parent=self.root)
             return
         self.status_var.set(f"已导出 {count} 个账号")
@@ -3745,7 +3999,7 @@ class SteamBanApp:
                     if not self._wait_resolve_retry(attempt):
                         break
                 try:
-                    real_id = steam_login.resolve_steam_id(name, password)
+                    real_id = steam_login.resolve_steam_id(name, password, cancel_event=getattr(self, 'query_cancel_event', None))
                     break
                 except steam_login.SteamAuthError as exc:
                     last_error = exc
@@ -3888,6 +4142,7 @@ class SteamBanApp:
 
     def _drain_events(self) -> None:
         changed = False
+        dirty_rows = set()
         processed = 0
         try:
             while processed < MAX_UI_EVENTS_PER_TICK:
@@ -3934,7 +4189,7 @@ class SteamBanApp:
                         self.query_finished_ids.add(account_id)
                     self.query_success_count += sum(1 for _id, result, _error in payload if result is not None)
                     self.query_success_var.set(f'查询成功: {self.query_success_count}')
-                    changed = True
+                    dirty_rows.update(item[0] for item in payload)
                 elif kind == 'query_state':
                     account_ids, state = payload
                     for account_id in account_ids:
@@ -3942,7 +4197,7 @@ class SteamBanApp:
                         if state == '查询失败':
                             self.query_pending_ids.discard(account_id)
                             self.query_finished_ids.add(account_id)
-                    changed = True
+                    dirty_rows.update(account_ids)
                 elif kind == 'query_merged':
                     old_id, canonical_id = payload
                     if old_id in self.checked_ids:
@@ -3953,7 +4208,7 @@ class SteamBanApp:
                     if canonical_id not in self.query_finished_ids:
                         self.query_pending_ids.add(canonical_id)
                         self.query_states[canonical_id] = '正在查询'
-                    changed = True
+                    dirty_rows.update((old_id, canonical_id))
                 elif kind == "query_progress":
                     completed, total = payload
                     self._set_query_progress(completed, total)
@@ -3963,17 +4218,17 @@ class SteamBanApp:
                     self._set_query_progress(processed, total, "正在解析 SteamID64")
                     self.status_var.set('正在取消查询…' if self._query_is_cancelled() else f'正在解析 ID：{account_name}')
                 elif kind == "query_done":
+                    dirty_rows.update(self.query_states)
                     self._finish_query()
                     self._set_query_progress(payload, payload, "查询完成")
                     self.status_var.set(f'查询完成：{payload}/{payload}')
-                    changed = True
                 elif kind == 'query_cancelled':
                     _completed, total = payload
                     completed = total - len(self.query_pending_ids)
+                    dirty_rows.update(self.query_pending_ids)
                     self._finish_query(cancelled=True)
                     self._set_query_progress(completed, total, '已取消')
                     self.status_var.set(f'查询已取消：{completed}/{total}')
-                    changed = True
                 elif kind == 'invalid_password_deleted':
                     account_id, name = payload
                     self.checked_ids.discard(account_id)
@@ -3981,15 +4236,16 @@ class SteamBanApp:
                     self.query_states.pop(account_id, None)
                     self.auto_deleted_wrong_password_count += 1
                     self.status_var.set(f'已删除错误密码账号：{name}')
-                    changed = True
+                    dirty_rows.add(account_id)
                 elif kind == "query_blocked":
                     completed, total, message = payload
+                    dirty_rows.update(self.query_states)
                     self._finish_query()
                     self._set_query_progress(completed, total, "查询已停止")
                     self.status_var.set(f'查询已停止：{brief_error_reason(message)}')
                     messagebox.showerror(APP_NAME, message, parent=self.root)
                     # SteamID 解析失败会由工作线程直接写入独立连接；即使没有 API 成功结果也要刷新列表。
-                    changed = True
+                    dirty_rows.update(self.query_finished_ids)
                 elif kind == "import_progress":
                     self.status_var.set('正在取消导入…' if self.import_cancel_event is not None and self.import_cancel_event.is_set()
                                         else f"正在导入：{payload['percent']}%")
@@ -4028,7 +4284,7 @@ class SteamBanApp:
                     self.login_running = False
                     self.login_cancel_event = None
                     self.cancel_login_button.configure(state="disabled")
-                    if account_id is not None:
+                    if account_id is not None and logged_in_at is not None:
                         self.store.mark_account_logged_in(account_id, logged_in_at)
                     self._set_controls(not (self.query_running or self.import_running))
                     self.status_var.set(message)
@@ -4063,7 +4319,9 @@ class SteamBanApp:
         except queue.Empty:
             pass
         if changed:
-            self.refresh_table()
+            self.refresh_table(preserve_rows=True)
+        elif dirty_rows:
+            self._refresh_changed_rows(dirty_rows)
         self.root.after(30 if processed else 120, self._drain_events)
 
     def _on_close(self) -> None:
@@ -4092,7 +4350,7 @@ def run_self_test() -> None:
     assert normalize_steam_id("76561198000000000") == "76561198000000000"
     assert version_key("v4.1.2") == (4, 1, 2)
     assert version_key("v5.0") == (5, 0, 0)
-    assert version_key(APP_VERSION) == (5, 0, 0)
+    assert version_key(APP_VERSION) == (5, 1, 0)
     assert version_key("3.1") == (3, 1, 0)
     assert version_key("5.0-beta") is None
     fixed_now = datetime.strptime("2026-09-22 12:00:00 +0800", "%Y-%m-%d %H:%M:%S %z")
@@ -4431,7 +4689,7 @@ def run_self_test() -> None:
             steam_login._paste = saved_paste
             steam_login._press = saved_press
             steam_login.LOGIN_COMMAND_GRACE = saved_grace
-        assert '不会模拟键盘鼠标' in fake_window_result, fake_window_result
+        assert '官方窗口' in fake_window_result, fake_window_result
         assert login_steps == [], login_steps
 
         # 主接口网络失败 + 备用主机 403 时，不能报成“Key 被撤销”。
@@ -4527,9 +4785,8 @@ def run_self_test() -> None:
         first = rows[0]
         expected_password = f"pw-{int(first['steam_id']) - 76561198000000000}"
         assert large_store.account_password(int(first["id"])) == expected_password
-        # v3.2.0 起按用户要求取消密码加密：密码以可见明文入库，因此这里反过来断言库中可读到它。
-        # 数据库文件本身就是敏感文件，程序会在界面上明确提示不要外发账号库、截图或导出文件。
-        assert expected_password in (root / "large.sqlite3").read_text(encoding="latin-1")
+        # v5.1 密码只在读取时解密，磁盘与 WAL 不再保存导入的明文。
+        assert expected_password not in (root / "large.sqlite3").read_text(encoding="latin-1")
         large_store.close()
 
         # CSV：支持账号+密码、没有 SteamID64 的表头格式；导入后保留占位 ID。
@@ -4717,7 +4974,7 @@ def run_self_test() -> None:
         saved_resolver = steam_login.resolve_steam_id
         saved_requester = request_player_bans
         try:
-            steam_login.resolve_steam_id = lambda account, password: "76561198000000004"
+            steam_login.resolve_steam_id = lambda account, password, **_kwargs: "76561198000000004"
             globals()["request_player_bans"] = lambda _key, ids: {
                 ids[0]: {
                     "SteamId": ids[0], "VACBanned": False, "NumberOfVACBans": 0,
@@ -4743,7 +5000,7 @@ def run_self_test() -> None:
         retry_app.events = queue.Queue()
         retry_calls = {"count": 0}
 
-        def flaky_resolver(_account, _password):
+        def flaky_resolver(_account, _password, **_kwargs):
             retry_calls["count"] += 1
             if retry_calls["count"] < 3:
                 raise URLError("timed out")
@@ -5021,5 +5278,10 @@ if __name__ == '__main__':
         run_self_test()
     else:
         app_root = ttk.Window(themename='flatly')
-        SteamBanApp(app_root)
+        try:
+            SteamBanApp(app_root)
+        except (OSError, sqlite3.Error, KeyStorageError) as exc:
+            messagebox.showerror(APP_NAME, f'无法打开账号库：{exc}', parent=app_root)
+            app_root.destroy()
+            sys.exit(1)
         app_root.mainloop()

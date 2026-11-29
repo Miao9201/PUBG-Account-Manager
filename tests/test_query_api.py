@@ -90,7 +90,7 @@ class QueryApiTest(unittest.TestCase):
                 app.events = queue.Queue()
                 delivered_before_second = []
                 progress_at_requests = []
-                def resolve(name, _password):
+                def resolve(name, _password, **_kwargs):
                     if name == 'second':
                         results = [payload for kind, payload in app.events.queue if kind == 'result_batch']
                         delivered_before_second.append([item[0] for batch in results for item in batch])

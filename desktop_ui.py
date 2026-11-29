@@ -311,6 +311,13 @@ class DesktopView:
         a.unqueried_filter_button.pack(side='left', padx=(0, 16))
         a.risk_filter_button = ttk.Checkbutton(f, text='仅有风险 / 异常', variable=a.show_only_risk_var, command=lambda: a._toggle_filter('risk'))
         a.risk_filter_button.pack(side='left')
+        search = tk.Frame(self.list_area, bg=BG)
+        search.pack(fill='x', pady=(0, 10))
+        self.label(search, '搜索账号 / Steam64 ID', background=BG, muted=True, size=9).pack(side='left', padx=(0, 10))
+        a.search_entry = ttk.Entry(search, textvariable=a.search_var, style='Fluent.TEntry')
+        a.search_entry.pack(side='left', fill='x', expand=True)
+        a.search_var.trace_add('write', a._search_changed)
+        a.search_entry.bind('<Escape>', lambda _e: a.search_var.set(''))
         a.query_progress_card = Card(self.list_area, height=54, padding=10)
         self.label(a.query_progress_card.body, variable=a.query_progress_var, size=9, muted=True).pack(side='left', padx=(0, 16))
         a.query_progress_bar = ttk.Progressbar(a.query_progress_card.body, maximum=100, mode='determinate')
@@ -405,9 +412,13 @@ class DesktopView:
             ('粘贴导入账号', '每行一个账号，使用 账号----密码 格式。', a.paste_import_button),
         )):
             if index:
-                tk.Frame(data_card.body, bg='#E5E1E5', height=1).pack(fill='x', pady=10)
+                tk.Frame(data_card.body, bg='#E5E1E5', height=1).pack(fill='x', pady=6)
             self._mirror(data_card.body, caption, source).pack(anchor='w')
             self.label(data_card.body, description, size=9, muted=True).pack(anchor='w', pady=(4, 0))
+        backups = tk.Frame(data_card.body, bg=CARD)
+        backups.pack(fill='x', pady=(8, 0))
+        self._button(backups, 'backup_accounts_button', '备份账号库', a.backup_accounts)
+        self._button(backups, 'restore_accounts_button', '恢复备份', a.restore_accounts)
         for column, caption in enumerate(('账号显示', '账号清理')):
             self.label(inner, caption, size=15, background=BG).grid(row=2, column=column, sticky='w', pady=(24, 12))
         display = Card(inner, height=154)
@@ -439,7 +450,7 @@ class DesktopView:
             '2. 登录账号：选中一个账号后点击“一键登录”，也可双击账号或点击该行的“登录”按钮。\n\n'
             '3. 查询封禁：在设置中填写并保存 Steam Web API Key，再点击“查询封禁”。优先查询勾选账号，其次查询高亮账号；未选择时查询全部。可用“仅未查询”筛选待查询账号。\n\n'
             '4. 查看状态：“封禁”汇总游戏、社区或库存／经济封禁，不检测 VAC；“未查询”和“查询失败”不代表封禁。\n\n'
-            '5. 账号清理：可在设置中开启“自动删除错误密码账号”，仅在 Steam 明确返回密码错误时删除。'
+            '5. 数据保护：密码与备份使用当前 Windows 用户加密。删除前自动备份，可在设置中备份或恢复；导出密码仍为明文。'
         ), muted=True, justify='left')
         guide.pack(fill='x')
         card.body.bind('<Configure>', lambda e: guide.configure(wraplength=max(200, e.width)))
